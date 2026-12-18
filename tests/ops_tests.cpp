@@ -2,8 +2,13 @@
 
 // Required for using M_PI_2 in MSVC.
 #define _USE_MATH_DEFINES
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <limits>
 #include <numeric>
+#include <random>
 #include <unordered_set>
 
 #include "doctest/doctest.h"
@@ -3225,6 +3230,312 @@ TEST_CASE("test sort op") {
   y = argsort(x, 0);
   eval(y);
   CHECK_EQ(y.shape(), Shape{0, 2});
+}
+
+TEST_CASE("test cpu sort edge cases") {
+  auto ref_sort_f32 = [](std::vector<float>& v) {
+    std::stable_sort(v.begin(), v.end(), [](float a, float b) {
+      if (std::isnan(a)) {
+        return false;
+      }
+      if (std::isnan(b)) {
+        return true;
+      }
+      return a < b;
+    });
+  };
+  auto f32_bits = [](float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, sizeof(u));
+    return u;
+  };
+  auto bits_to_f32 = [](uint32_t u) {
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+  };
+
+  std::mt19937 rng(20250101);
+
+  // 1. All sizes N = 0..128 and larger boundary sizes for int32, uint32,
+  // float32
+  std::vector<int> sizes;
+  for (int n = 0; n <= 128; ++n) {
+    sizes.push_back(n);
+  }
+  for (int n : {255, 256, 257, 513, 1025, 4097}) {
+    sizes.push_back(n);
+  }
+
+  for (int n : sizes) {
+    // int32: random + extremes
+    {
+      std::vector<int32_t> vals(n);
+      for (int i = 0; i < n; ++i) {
+        vals[i] = static_cast<int32_t>(rng());
+      }
+      if (n >= 4) {
+        vals[0] = std::numeric_limits<int32_t>::max();
+        vals[1] = std::numeric_limits<int32_t>::min();
+        vals[n - 1] = std::numeric_limits<int32_t>::max();
+        vals[n / 2] = std::numeric_limits<int32_t>::min();
+      }
+      auto x = array(vals.data(), {n}, int32);
+      auto y = sort(x, 0, Device::cpu);
+      eval(y);
+      std::vector<int32_t> ref = vals;
+      std::sort(ref.begin(), ref.end());
+      const int32_t* out = y.data<int32_t>();
+      for (int i = 0; i < n; ++i) {
+        CHECK_EQ(out[i], ref[i]);
+      }
+    }
+
+    // uint32: random + extremes
+    {
+      std::vector<uint32_t> vals(n);
+      for (int i = 0; i < n; ++i) {
+        vals[i] = rng();
+      }
+      if (n >= 4) {
+        vals[0] = std::numeric_limits<uint32_t>::max();
+        vals[1] = 0u;
+        vals[n - 1] = std::numeric_limits<uint32_t>::max();
+        vals[n / 2] = 0u;
+      }
+      auto x = array(vals.data(), {n}, uint32);
+      auto y = sort(x, 0, Device::cpu);
+      eval(y);
+      std::vector<uint32_t> ref = vals;
+      std::sort(ref.begin(), ref.end());
+      const uint32_t* out = y.data<uint32_t>();
+      for (int i = 0; i < n; ++i) {
+        CHECK_EQ(out[i], ref[i]);
+      }
+    }
+
+    // float32: random, infinities, subnormals, -0.0f / +0.0f
+    {
+      std::uniform_real_distribution<float> dist(-1e3f, 1e3f);
+      std::vector<float> vals(n);
+      for (int i = 0; i < n; ++i) {
+        vals[i] = dist(rng);
+      }
+      if (n >= 8) {
+        vals[0] = std::numeric_limits<float>::infinity();
+        vals[1] = -std::numeric_limits<float>::infinity();
+        vals[2] = +0.0f;
+        vals[3] = -0.0f;
+        vals[4] = std::numeric_limits<float>::denorm_min();
+        vals[5] = -std::numeric_limits<float>::denorm_min();
+        vals[6] = std::numeric_limits<float>::max();
+        vals[7] = -std::numeric_limits<float>::max();
+      }
+      auto x = array(vals.data(), {n}, float32);
+      auto y = sort(x, 0, Device::cpu);
+      eval(y);
+      std::vector<float> ref = vals;
+      ref_sort_f32(ref);
+      const float* out = y.data<float>();
+      int in_neg_zero = 0;
+      int in_pos_zero = 0;
+      int out_neg_zero = 0;
+      int out_pos_zero = 0;
+      for (int i = 0; i < n; ++i) {
+        CHECK_EQ(out[i], ref[i]);
+        if (vals[i] == 0.0f) {
+          (std::signbit(vals[i]) ? in_neg_zero : in_pos_zero)++;
+        }
+        if (out[i] == 0.0f) {
+          (std::signbit(out[i]) ? out_neg_zero : out_pos_zero)++;
+        }
+      }
+      CHECK_EQ(out_neg_zero, in_neg_zero);
+      CHECK_EQ(out_pos_zero, in_pos_zero);
+    }
+  }
+
+  // 2. Distributions: sorted, reverse-sorted, all-equal, few-unique duplicates
+  for (int n : {7, 8, 16, 31, 32, 63, 64, 65, 128, 300, 1024}) {
+    for (int mode = 0; mode < 4; ++mode) {
+      std::vector<int32_t> vals(n);
+      for (int i = 0; i < n; ++i) {
+        if (mode == 0) {
+          vals[i] = i;
+        } else if (mode == 1) {
+          vals[i] = n - i;
+        } else if (mode == 2) {
+          vals[i] = 42;
+        } else {
+          vals[i] = static_cast<int32_t>(rng() % 5) - 2;
+        }
+      }
+      auto x = array(vals.data(), {n}, int32);
+      auto y = sort(x, 0, Device::cpu);
+      eval(y);
+      std::sort(vals.begin(), vals.end());
+      const int32_t* out = y.data<int32_t>();
+      for (int i = 0; i < n; ++i) {
+        CHECK_EQ(out[i], vals[i]);
+      }
+    }
+  }
+
+  // 3. Signed zero preservation across NEON sort + merge boundaries
+  for (int n : {2, 3, 4, 8, 15, 16, 32, 64, 128, 300}) {
+    std::vector<float> vals(n);
+    for (int i = 0; i < n; ++i) {
+      vals[i] = (i % 3 == 0) ? +0.0f : (i % 3 == 1 ? -0.0f : -1.0f);
+    }
+    auto x = array(vals.data(), {n}, float32);
+    auto y = sort(x, 0, Device::cpu);
+    eval(y);
+    const float* out = y.data<float>();
+    int in_neg = 0;
+    int in_pos = 0;
+    int out_neg = 0;
+    int out_pos = 0;
+    for (int i = 0; i < n; ++i) {
+      if (vals[i] == 0.0f) {
+        (std::signbit(vals[i]) ? in_neg : in_pos)++;
+      }
+      if (out[i] == 0.0f) {
+        (std::signbit(out[i]) ? out_neg : out_pos)++;
+      }
+    }
+    CHECK_EQ(out_neg, in_neg);
+    CHECK_EQ(out_pos, in_pos);
+#if (defined(__aarch64__) || defined(__arm64__)) && defined(__ARM_NEON) && \
+    !defined(_MSC_VER)
+    bool seen_pos_zero = false;
+    for (int i = 0; i < n; ++i) {
+      if (out[i] == 0.0f) {
+        if (std::signbit(out[i])) {
+          CHECK_FALSE(seen_pos_zero);
+        } else {
+          seen_pos_zero = true;
+        }
+      }
+    }
+#endif
+  }
+
+  // 4. Float NaN handling: +qNaN, -qNaN, custom payloads, all-NaN, mixed +inf
+  const float qnan_pos = bits_to_f32(0x7FC00001u);
+  const float qnan_neg = bits_to_f32(0xFFC00002u);
+  const float qnan_pay = bits_to_f32(0x7FC0BEEFu);
+  for (int n : {1, 2, 4, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 257, 1000}) {
+    // Mixed NaNs with +/-inf, -0.0f, +0.0f, finite
+    {
+      std::vector<float> vals(n);
+      for (int i = 0; i < n; ++i) {
+        if (i % 7 == 0) {
+          vals[i] = qnan_pos;
+        } else if (i % 11 == 0) {
+          vals[i] = qnan_neg;
+        } else if (i % 13 == 0) {
+          vals[i] = qnan_pay;
+        } else if (i % 5 == 0) {
+          vals[i] = std::numeric_limits<float>::infinity();
+        } else if (i % 5 == 1) {
+          vals[i] = -std::numeric_limits<float>::infinity();
+        } else {
+          vals[i] = static_cast<float>((i * 37) % 101) - 50.0f;
+        }
+      }
+      auto x = array(vals.data(), {n}, float32);
+      auto y = sort(x, 0, Device::cpu);
+      eval(y);
+      std::vector<float> ref = vals;
+      ref_sort_f32(ref);
+      const float* out = y.data<float>();
+      for (int i = 0; i < n; ++i) {
+        if (std::isnan(ref[i])) {
+          CHECK(std::isnan(out[i]));
+          CHECK_EQ(f32_bits(out[i]), f32_bits(ref[i]));
+        } else {
+          CHECK_FALSE(std::isnan(out[i]));
+          CHECK_EQ(out[i], ref[i]);
+        }
+      }
+    }
+    // All-NaN row
+    {
+      std::vector<float> vals(n, qnan_neg);
+      for (int i = 0; i < n; i += 2) {
+        vals[i] = qnan_pos;
+      }
+      auto x = array(vals.data(), {n}, float32);
+      auto y = sort(x, 0, Device::cpu);
+      eval(y);
+      const float* out = y.data<float>();
+      for (int i = 0; i < n; ++i) {
+        CHECK(std::isnan(out[i]));
+        CHECK_EQ(f32_bits(out[i]), f32_bits(vals[i]));
+      }
+    }
+  }
+
+  // 5. Batched 2D/3D, strided views, transposed views, negative strides,
+  // broadcast
+  {
+    std::vector<float> vals(4 * 17 * 35);
+    for (size_t i = 0; i < vals.size(); ++i) {
+      vals[i] = static_cast<float>(static_cast<int32_t>(rng() % 2000) - 1000);
+    }
+    vals[5] = qnan_pos;
+    vals[100] = qnan_neg;
+    auto x = array(vals.data(), {4, 17, 35}, float32);
+    for (int axis : {0, 1, 2, -1}) {
+      auto y = sort(x, axis, Device::cpu);
+      auto idx = argsort(x, axis, Device::cpu);
+      auto gathered = take_along_axis(x, idx, axis, Device::cpu);
+      eval(y);
+      eval(gathered);
+      CHECK(array_equal(y, gathered, true, Device::cpu).item<bool>());
+    }
+    // Transposed and strided views
+    auto xt = transpose(x, {2, 0, 1});
+    for (int axis : {0, 1, 2}) {
+      auto y = sort(xt, axis, Device::cpu);
+      auto idx = argsort(xt, axis, Device::cpu);
+      auto gathered = take_along_axis(xt, idx, axis, Device::cpu);
+      eval(y);
+      eval(gathered);
+      CHECK(array_equal(y, gathered, true, Device::cpu).item<bool>());
+    }
+    // Strided slice (stride=2 on sorted axis) & negative non-sorted axis stride
+    auto xs = slice(x, {3, 0, 0}, {-1, 17, 35}, {-1, 1, 2}, Device::cpu);
+    auto ys = sort(xs, 2, Device::cpu);
+    auto idxs = argsort(xs, 2, Device::cpu);
+    auto gs = take_along_axis(xs, idxs, 2, Device::cpu);
+    eval(ys);
+    eval(gs);
+    CHECK(array_equal(ys, gs, true, Device::cpu).item<bool>());
+
+    // Broadcast (zero-stride) input
+    auto b = broadcast_to(
+        array({3.0f, qnan_pos, -1.0f, 0.0f, 2.0f, -1.0f, 5.0f, 1.0f}),
+        {16, 8},
+        Device::cpu);
+    for (int axis : {0, 1}) {
+      auto yb = sort(b, axis, Device::cpu);
+      auto idxb = argsort(b, axis, Device::cpu);
+      auto gb = take_along_axis(b, idxb, axis, Device::cpu);
+      eval(yb);
+      eval(gb);
+      CHECK(array_equal(yb, gb, true, Device::cpu).item<bool>());
+    }
+  }
+
+  // 6. Verify argsort remains stable on equal keys and NaNs
+  {
+    auto x = array({2.0f, qnan_pos, 1.0f, 2.0f, 1.0f, qnan_neg, 2.0f}, float32);
+    auto idx = argsort(x, 0, Device::cpu);
+    eval(idx);
+    auto expected = array({2u, 4u, 0u, 3u, 6u, 1u, 5u}, uint32);
+    CHECK(array_equal(idx, expected, Device::cpu).item<bool>());
+  }
 }
 
 TEST_CASE("test pad") {
